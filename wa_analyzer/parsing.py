@@ -34,6 +34,7 @@ from __future__ import annotations
 import io
 import re
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -230,6 +231,12 @@ def read_upload(data: bytes, filename: str = "") -> tuple[str, list[str]]:
         return text, warnings
 
 
+def _is_mac_metadata(info: zipfile.ZipInfo) -> bool:
+    """macOS 'Compress' adds ``__MACOSX/`` and ``._name`` AppleDouble entries (binary, not chats)."""
+    name = info.filename
+    return name.startswith("__MACOSX/") or name.rsplit("/", 1)[-1].startswith("._")
+
+
 def _extract_zip_text(data: bytes, warnings: list[str]) -> bytes:
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
@@ -239,7 +246,7 @@ def _extract_zip_text(data: bytes, warnings: list[str]) -> bytes:
         infos = zf.infolist()
         if len(infos) > config.MAX_ZIP_MEMBERS:
             raise ParseError("The ZIP file contains too many entries. Export the chat 'Without media'.")
-        txt = [i for i in infos if i.filename.lower().endswith(".txt") and not i.is_dir()]
+        txt = [i for i in infos if i.filename.lower().endswith(".txt") and not i.is_dir() and not _is_mac_metadata(i)]
         if not txt:
             raise ParseError("The ZIP file does not contain a .txt chat export.")
         preferred = [i for i in txt if i.filename.rsplit("/", 1)[-1].lower() == "_chat.txt"]
@@ -250,8 +257,15 @@ def _extract_zip_text(data: bytes, warnings: list[str]) -> bytes:
             raise ParseError("Encrypted ZIP files are not supported.")
         if info.file_size > config.MAX_UPLOAD_BYTES:
             raise ParseError(f"The chat inside the ZIP is larger than the {config.MAX_UPLOAD_MB} MB limit.")
-        with zf.open(info) as fh:
-            content = fh.read(config.MAX_UPLOAD_BYTES + 1)  # do not trust the declared size
+        try:
+            with zf.open(info) as fh:
+                content = fh.read(config.MAX_UPLOAD_BYTES + 1)  # do not trust the declared size
+        except NotImplementedError as exc:  # e.g. Deflate64 or another unsupported method
+            raise ParseError(
+                "The ZIP file uses a compression method that is not supported. Upload the .txt file instead."
+            ) from exc
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:  # bad CRC, truncated or corrupt data
+            raise ParseError("The ZIP file is damaged and could not be read.") from exc
         if len(content) > config.MAX_UPLOAD_BYTES:
             raise ParseError(f"The chat inside the ZIP is larger than the {config.MAX_UPLOAD_MB} MB limit.")
         return content
