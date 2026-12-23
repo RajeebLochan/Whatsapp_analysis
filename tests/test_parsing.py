@@ -313,6 +313,37 @@ def test_read_upload_zip_without_text():
         read_upload(_zip({"a.jpg": b"\xff"}), "c.zip")
 
 
+def test_read_upload_zip_ignores_macos_metadata_entries():
+    data = _zip(
+        {
+            "__MACOSX/._chat.txt": b"\x00\x05\x16\x07" + b"\x00" * 60,  # AppleDouble resource fork
+            "chat.txt": b"05/01/2024, 09:00 - A: hi\n",
+        }
+    )
+    text, warnings = read_upload(data, "chat.zip")
+    assert parse_chat(text).df.loc[0, "sender"] == "A"
+    assert warnings == []
+
+
+def test_read_upload_zip_with_corrupt_data_raises_safe_error():
+    data = bytearray(_zip({"_chat.txt": b"[05/01/2024, 09:00:00] A: hi\n" * 50}))
+    data[30 + len("_chat.txt") + 10] ^= 0xFF  # flip a byte in the member's compressed data
+    with pytest.raises(ParseError, match="damaged"):
+        read_upload(bytes(data), "c.zip")
+
+
+def test_read_upload_zip_with_unsupported_compression_raises_safe_error():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr("_chat.txt", b"[05/01/2024, 09:00:00] A: hi\n")
+    data = bytearray(buf.getvalue())
+    data[8] = 9  # local header: compression method 9 (Deflate64)
+    central = data.find(b"PK\x01\x02")
+    data[central + 10] = 9  # central directory: same method
+    with pytest.raises(ParseError, match="compression method"):
+        read_upload(bytes(data), "c.zip")
+
+
 def test_timestamp_like_text_inside_message_keeps_alignment():
     # The original parser crashed here ("All arrays must be of the same length").
     chat = (
